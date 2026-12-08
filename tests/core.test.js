@@ -94,3 +94,28 @@ test('card status and logs survive closing and reopening the database',()=>{
     rmdirSync(dir);
   }
 });
+
+test('maintenance tracks live limit switch changes and RFID sensor scans',()=>{
+  const store=openStore(':memory:');
+  store.addCard('AABBCCDD','Rico');
+  const bridge=new DoorBridge(store,{});
+  bridge.connected=true;
+  const send=(topic,body)=>bridge.receive(`smartdoor/door1/${topic}`,Buffer.from(JSON.stringify(body)),{retain:false});
+  send('state',{door_closed:true,switch_pressed:true,locked:true,servo_us:1000,alarm:false,reader_ready:true,rfid_version:0x92,oled_ready:true});
+  send('state',{door_closed:false,switch_pressed:false,locked:true,servo_us:1000,alarm:false,reader_ready:true,rfid_version:0x92,oled_ready:true});
+  send('sensor/rfid',{uid:'aabbccdd',type:'MIFARE 1KB',mode:'access'});
+  send('sensor/rfid',{uid:'11223344',type:'MIFARE 1KB',mode:'busy'});
+  const m=bridge.maintenance();
+  assert.equal(m.online,true);
+  assert.equal(m.device.switch_pressed,false);
+  assert.equal(m.device.servo_us,1000);
+  assert.equal(m.last_rfid.uid,'11223344');
+  assert.equal(m.last_rfid.card_status,'unknown');
+  assert.equal(m.events.length,3);
+  assert.equal(m.events[0].type,'rfid');
+  assert.equal(m.events[2].type,'switch');
+  bridge.clearMaintenance();
+  assert.equal(bridge.maintenance().last_rfid,null);
+  assert.equal(bridge.maintenance().events.length,0);
+  store.db.close();
+});

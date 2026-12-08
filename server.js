@@ -157,6 +157,8 @@ export function createApp(config=process.env) {
         bridge.cancelEnrollment();bridge.close();bridge=new DoorBridge(store,cfg);bridge.start();return json(200,{ok:true});
       }
       if(url.pathname==='/api/mqtt/reconnect' && req.method==='POST'){bridge.client?.reconnect();return json(200,{ok:true,connected:bridge.connected});}
+      if(url.pathname==='/api/maintenance' && req.method==='GET')return json(200,bridge.maintenance());
+      if(url.pathname==='/api/maintenance/clear' && req.method==='POST'){bridge.clearMaintenance();return json(200,{ok:true});}
       return json(404,{error:'Tidak ditemukan.'});
     } catch(error) {
       const duplicate=String(error.message).includes('UNIQUE constraint');

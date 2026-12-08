@@ -1,4 +1,6 @@
 #include <WiFi.h>
+#include <WiFiUdp.h>
+#include <ESPmDNS.h>
 #include <SPI.h>
 #include <Wire.h>
 #include <MFRC522.h>
@@ -15,18 +17,28 @@
 struct MqttPacket { char suffix[64]; char payload[768]; };
 QueueHandle_t outgoingQueue, incomingQueue;
 std::atomic<bool> brokerOnline{false};
+std::atomic<bool> stateRequested{false};
 WiFiClient network;
+WiFiUDP discoveryUdp;
 PubSubClient mqtt(network);
+IPAddress brokerIp;
+uint16_t brokerPort = MQTT_PORT;
 MFRC522 rfid(PIN_RFID_SS, PIN_RFID_RST);
 Adafruit_SSD1306 oled(128, 64, &Wire, -1);
 bool oledReady = false, readerReady = false;
+byte rfidVersion = 0;
 DoorState door(DOOR_ALARM_MS, UNLOCK_WINDOW_MS);
+bool lastRawSwitch = false;
+uint32_t lastSwitchNotifyAt = 0;
 uint32_t lastStateAt = 0, lastDisplayAt = 0;
 uint32_t bootId = 0, sequence = 0, requestAt = 0, enrollAt = 0;
 String pendingId, pendingUid, enrollId;
+String lastScannedUid;
+uint32_t lastScannedAt = 0;
 String screenTitle, screenName;
 uint32_t screenAt = 0, soundAt = 0;
 int screenIcon = 0, soundMode = 0;
+uint32_t activeBuzzerFreq = 0;
 
 String topic(const char *suffix) { return String(MQTT_PREFIX) + "/" + suffix; }
 String nextId() {
@@ -44,15 +56,27 @@ bool publishJson(const char *suffix, const JsonDocument &doc) {
 }
 void stateUpdate() {
   JsonDocument doc;
-  doc["door_closed"] = door.closed; doc["locked"] = door.locked; doc["alarm"] = door.alarm;
+  bool rawPressed = digitalRead(PIN_SWITCH) == LOW;
+  doc["door_closed"] = door.closed;
+  doc["switch_pressed"] = rawPressed;
+  doc["locked"] = door.locked;
+  doc["servo_us"] = door.locked ? SERVO_LOCK_US : SERVO_UNLOCK_US;
+  doc["alarm"] = door.alarm;
+  doc["buzzer_on"] = activeBuzzerFreq > 0;
   doc["enrolling"] = enrollId.length() > 0;
-  doc["reader_ready"] = readerReady; doc["oled_ready"] = oledReady;
-  doc["rssi"] = WiFi.RSSI(); doc["uptime_s"] = millis() / 1000;
-  publishJson("state", doc); lastStateAt = millis();
+  doc["reader_ready"] = readerReady;
+  doc["rfid_version"] = rfidVersion;
+  doc["oled_ready"] = oledReady;
+  doc["last_uid"] = lastScannedUid;
+  doc["last_uid_age_s"] = lastScannedUid.length() ? static_cast<long>((millis() - lastScannedAt) / 1000) : -1;
+  doc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "";
+  doc["rssi"] = WiFi.RSSI();
+  doc["uptime_s"] = millis() / 1000;
+  publishJson("state", doc);
+  lastStateAt = millis();
 }
 void setLock(bool value) {
   door.locked = value;
-  // Conservative SG90 pulse range; calibrate angles before attaching the latch.
   uint32_t micros = value ? SERVO_LOCK_US : SERVO_UNLOCK_US;
   uint32_t duty = micros * 65535UL / 20000UL;
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -60,10 +84,18 @@ void setLock(bool value) {
 #else
   ledcWrite(0, duty);
 #endif
+  Serial.printf("SERVO -> %s (%lu us)\n", value ? "KUNCI" : "BUKA", (unsigned long)micros);
   stateUpdate();
 }
-void buzz(bool on) {
-  digitalWrite(PIN_BUZZER, (on == BUZZER_ACTIVE_HIGH) ? HIGH : LOW);
+void buzz(bool on, uint32_t freq = BUZZER_FREQ_HZ) {
+  uint32_t target = on ? freq : 0;
+  if (target == activeBuzzerFreq) return;
+  activeBuzzerFreq = target;
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWriteTone(PIN_BUZZER, target);
+#else
+  ledcWriteTone(1, target);
+#endif
 }
 void playSound(int mode) { soundMode = mode; soundAt = millis(); }
 void updateSound() {
@@ -78,6 +110,16 @@ void updateSound() {
 }
 void showMessage(const String &title, const String &name, int icon) {
   screenTitle = title; screenName = name; screenIcon = icon; screenAt = millis();
+}
+void publishRfidSensor(const String &uid, const String &cardType, const char *mode) {
+  JsonDocument doc;
+  doc["uid"] = uid;
+  doc["type"] = cardType;
+  doc["mode"] = mode;
+  doc["switch_pressed"] = digitalRead(PIN_SWITCH) == LOW;
+  doc["door_closed"] = door.closed;
+  doc["locked"] = door.locked;
+  publishJson("sensor/rfid", doc);
 }
 void accessEvent(const String &id, const String &uid, bool allowed, const char *reason) {
   JsonDocument doc;
@@ -123,15 +165,23 @@ void handleCommand(char *incomingTopic, byte *payload, unsigned int length) {
   }
 }
 void updateDoor() {
+  bool rawPressed = digitalRead(PIN_SWITCH) == LOW;
   bool wasClosed = door.closed, wasLocked = door.locked, wasAlarm = door.alarm;
-  door.update(digitalRead(PIN_SWITCH) == LOW, millis());
-  if (wasLocked != door.locked) setLock(door.locked);
+  bool rawChanged = false;
+  if (rawPressed != lastRawSwitch && millis() - lastSwitchNotifyAt >= 80) {
+    lastRawSwitch = rawPressed;
+    lastSwitchNotifyAt = millis();
+    rawChanged = true;
+    Serial.println(rawPressed ? "SWITCH: TERTEKAN (LOW)" : "SWITCH: TIDAK TERTEKAN (HIGH)");
+  }
+  door.update(rawPressed, millis());
   if (wasClosed != door.closed) {
     if (!door.closed && enrollId.length()) clearEnrollment("cancelled");
     if (door.closed) { soundMode = 0; buzz(false); screenAt = 0; }
     Serial.println(door.closed ? "DOOR CLOSED" : "DOOR OPEN");
   }
-  if (wasClosed != door.closed || wasLocked != door.locked || wasAlarm != door.alarm) stateUpdate();
+  if (wasLocked != door.locked) setLock(door.locked);
+  else if (rawChanged || wasClosed != door.closed || wasAlarm != door.alarm) stateUpdate();
 }
 void scanCard() {
   if (pendingId.length() || !readerReady) return;
@@ -141,8 +191,13 @@ void scanCard() {
     if (rfid.uid.uidByte[i] < 16) uid += "0";
     uid += String(rfid.uid.uidByte[i], HEX);
   }
-  uid.toUpperCase(); rfid.PICC_HaltA(); rfid.PCD_StopCrypto1();
-  Serial.println("UID: " + uid);
+  uid.toUpperCase();
+  String cardType = String(rfid.PICC_GetTypeName(rfid.PICC_GetType(rfid.uid.sak)));
+  rfid.PICC_HaltA(); rfid.PCD_StopCrypto1();
+  lastScannedUid = uid; lastScannedAt = millis();
+  const char *mode = enrollId.length() ? "enroll" : (!door.closed || !door.locked || door.alarm ? "busy" : "access");
+  Serial.printf("RFID UID: %s (%s) | mode=%s\n", uid.c_str(), cardType.c_str(), mode);
+  publishRfidSensor(uid, cardType, mode);
   if (enrollId.length()) {
     if (millis() - enrollAt >= 60000) { clearEnrollment("expired"); return; }
     enrollmentEvent(enrollId, "captured", uid);
@@ -185,24 +240,95 @@ void onNetworkMessage(char *incomingTopic, byte *payload, unsigned int length) {
   memcpy(packet.payload, payload, length);
   xQueueSend(incomingQueue, &packet, 0);
 }
+bool checkDiscoveryBeacon(IPAddress &outIp, uint16_t &outPort) {
+  int len = discoveryUdp.parsePacket();
+  if (len <= 0 || len >= 128) {
+    if (len > 0) discoveryUdp.flush();
+    return false;
+  }
+  char buf[128];
+  int n = discoveryUdp.read(buf, sizeof(buf) - 1);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  String expected = String("SMARTDOOR_BROKER|") + MQTT_PREFIX + "|";
+  String msg(buf);
+  if (!msg.startsWith(expected)) return false;
+  int parsedPort = msg.substring(expected.length()).toInt();
+  if (parsedPort < 1 || parsedPort > 65535) parsedPort = MQTT_PORT;
+  IPAddress sender = discoveryUdp.remoteIP();
+  if (sender == IPAddress(0, 0, 0, 0)) return false;
+  outIp = sender;
+  outPort = static_cast<uint16_t>(parsedPort);
+  return true;
+}
 void networkTask(void *) {
-  uint32_t lastWifiTry = 0, lastMqttTry = 0;
+  uint32_t lastWifiTry = 0, lastMqttTry = 0, lastMdnsTry = 0;
+  bool wifiWasConnected = false;
+  bool mdnsReady = false;
+  if (!brokerIp.fromString(MQTT_HOST)) brokerIp = IPAddress(0, 0, 0, 0);
+  if (brokerIp != IPAddress(0, 0, 0, 0)) mqtt.setServer(brokerIp, brokerPort);
   for (;;) {
     uint32_t now = millis();
     if (WiFi.status() != WL_CONNECTED) {
+      if (wifiWasConnected) {
+        wifiWasConnected = false;
+        discoveryUdp.stop();
+        if (mdnsReady) { MDNS.end(); mdnsReady = false; }
+        Serial.println("WiFi DISCONNECTED");
+      }
       brokerOnline = false;
-      if (now - lastWifiTry >= 10000) { lastWifiTry = now; WiFi.reconnect(); }
+      if (now - lastWifiTry >= 10000) {
+        lastWifiTry = now;
+        Serial.printf("Menghubungkan WiFi: %s...\n", WIFI_SSID);
+        WiFi.reconnect();
+      }
     } else {
-      if (!mqtt.connected() && now - lastMqttTry >= 5000) {
-        lastMqttTry = now;
-        String clientId = "smartdoor-esp32-" + String(bootId, HEX);
-        if (mqtt.connect(clientId.c_str(), MQTT_USERNAME, MQTT_PASSWORD,
-                         topic("availability").c_str(), 1, true, "{\"online\":false}")) {
-          mqtt.subscribe(topic("access/decision").c_str(), 1);
-          mqtt.subscribe(topic("enroll/command").c_str(), 1);
-          mqtt.publish(topic("availability").c_str(), "{\"online\":true}", true);
-          Serial.println("MQTT CONNECTED");
-        } else Serial.printf("MQTT ERROR: %d\n", mqtt.state());
+      if (!wifiWasConnected) {
+        wifiWasConnected = true;
+        discoveryUdp.begin(MQTT_DISCOVERY_PORT);
+        mdnsReady = MDNS.begin("smartdoor-esp32");
+        lastMqttTry = 0;
+        lastMdnsTry = 0;
+        Serial.printf("WiFi CONNECTED | IP: %s | RSSI: %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      }
+      if (mqtt.connected()) {
+        while (discoveryUdp.parsePacket() > 0) discoveryUdp.flush();
+      } else {
+        IPAddress foundIp;
+        uint16_t foundPort = MQTT_PORT;
+        if (checkDiscoveryBeacon(foundIp, foundPort)) {
+          if (foundIp != brokerIp || foundPort != brokerPort) {
+            brokerIp = foundIp;
+            brokerPort = foundPort;
+            mqtt.setServer(brokerIp, brokerPort);
+            lastMqttTry = 0;
+            Serial.printf("AUTO-DISCOVER (UDP) -> Broker %s:%u\n", brokerIp.toString().c_str(), brokerPort);
+          }
+        } else if (mdnsReady && (lastMdnsTry == 0 || now - lastMdnsTry >= 10000)) {
+          lastMdnsTry = now;
+          IPAddress mdnsIp = MDNS.queryHost(MQTT_MDNS_HOST, 1000);
+          if (mdnsIp != IPAddress(0, 0, 0, 0) && mdnsIp != brokerIp) {
+            brokerIp = mdnsIp;
+            brokerPort = MQTT_PORT;
+            mqtt.setServer(brokerIp, brokerPort);
+            lastMqttTry = 0;
+            Serial.printf("AUTO-DISCOVER (mDNS %s.local) -> Broker %s:%u\n", MQTT_MDNS_HOST, brokerIp.toString().c_str(), brokerPort);
+          }
+        }
+        if (brokerIp != IPAddress(0, 0, 0, 0) && (lastMqttTry == 0 || now - lastMqttTry >= 4000)) {
+          lastMqttTry = now;
+          String clientId = "smartdoor-esp32-" + String(bootId, HEX);
+          if (mqtt.connect(clientId.c_str(), MQTT_USERNAME, MQTT_PASSWORD,
+                           topic("availability").c_str(), 1, true, "{\"online\":false}")) {
+            mqtt.subscribe(topic("access/decision").c_str(), 1);
+            mqtt.subscribe(topic("enroll/command").c_str(), 1);
+            mqtt.publish(topic("availability").c_str(), "{\"online\":true}", true);
+            stateRequested = true;
+            Serial.printf("MQTT CONNECTED -> %s:%u\n", brokerIp.toString().c_str(), brokerPort);
+          } else {
+            Serial.printf("MQTT ERROR (%s:%u): %d (menunggu auto-discover...)\n", brokerIp.toString().c_str(), brokerPort, mqtt.state());
+          }
+        }
       }
       mqtt.loop(); brokerOnline = mqtt.connected();
     }
@@ -214,24 +340,36 @@ void networkTask(void *) {
   }
 }
 void setup() {
-  Serial.begin(115200); bootId = esp_random();
-  pinMode(PIN_SWITCH, INPUT_PULLUP); pinMode(PIN_BUZZER, OUTPUT); buzz(false);
-  door.begin(digitalRead(PIN_SWITCH) == LOW, millis());
+  Serial.begin(115200);
+  delay(300);
+  bootId = esp_random();
+  pinMode(PIN_SWITCH, INPUT_PULLUP);
+  lastRawSwitch = digitalRead(PIN_SWITCH) == LOW;
+  door.begin(lastRawSwitch, millis());
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   ledcAttach(PIN_SERVO, 50, 16);
+  ledcAttach(PIN_BUZZER, BUZZER_FREQ_HZ, 8);
+  ledcWriteTone(PIN_BUZZER, 0);
 #else
   ledcSetup(0, 50, 16); ledcAttachPin(PIN_SERVO, 0);
+  ledcSetup(1, BUZZER_FREQ_HZ, 8); ledcAttachPin(PIN_BUZZER, 1);
+  ledcWriteTone(1, 0);
 #endif
   setLock(true);
   Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
   Wire.beginTransmission(OLED_ADDRESS);
   oledReady = Wire.endTransmission() == 0 && oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS);
   SPI.begin(18, 19, 23, PIN_RFID_SS); rfid.PCD_Init();
-  byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
-  readerReady = version != 0 && version != 0xFF;
-  Serial.printf("RC522 version: 0x%02X | OLED: %s\n", version, oledReady ? "OK" : "ERROR");
+  rfidVersion = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+  readerReady = rfidVersion != 0 && rfidVersion != 0xFF;
+  Serial.printf("RC522 version: 0x%02X (%s) | OLED: %s | Switch: %s\n",
+                rfidVersion, readerReady ? "OK" : "ERROR",
+                oledReady ? "OK" : "ERROR",
+                lastRawSwitch ? "TERTEKAN (LOW)" : "TIDAK TERTEKAN (HIGH)");
+  Serial.printf("Servo PWM -> LOCK: %d us | UNLOCK: %d us | Buzzer PWM: %d Hz (GPIO %d)\n",
+                SERVO_LOCK_US, SERVO_UNLOCK_US, BUZZER_FREQ_HZ, PIN_BUZZER);
   network.setTimeout(1);
-  mqtt.setServer(MQTT_HOST, MQTT_PORT); mqtt.setCallback(onNetworkMessage);
+  mqtt.setCallback(onNetworkMessage);
   mqtt.setBufferSize(1024); mqtt.setSocketTimeout(1); mqtt.setKeepAlive(10);
   WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   outgoingQueue = xQueueCreate(12, sizeof(MqttPacket));
@@ -249,6 +387,6 @@ void loop() {
   }
   if (enrollId.length() && millis() - enrollAt >= 60000) clearEnrollment("expired");
   scanCard();
-  if (brokerOnline.load() && millis() - lastStateAt >= 5000) stateUpdate();
+  if (brokerOnline.load() && (stateRequested.exchange(false) || millis() - lastStateAt >= 5000)) stateUpdate();
   updateDoor(); updateSound(); drawScreen(); delay(2);
 }

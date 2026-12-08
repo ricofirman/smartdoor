@@ -1,9 +1,9 @@
 const app=document.querySelector('#app'),dialog=document.querySelector('#dialog');
-let state=null,users=[],history=null,settings=null,route='dashboard',cardPage=1,cardQuery='',cardStatus='';
-let historyFilter={from:'',to:'',result:'',q:'',page:1},requestNumber=0,toastTimer;
+let state=null,users=[],history=null,settings=null,maintenance=null,route='dashboard',cardPage=1,cardQuery='',cardStatus='';
+let historyFilter={from:'',to:'',result:'',q:'',page:1},requestNumber=0,toastTimer,maintenanceBusy=false;
 const e=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const asset=(screen,name)=>`/assets/${screen}-img${name}.svg`;
-const icons={dashboard:['cards','LayoutDashboard'],cards:['cards','ContactRound'],history:['cards','History'],enroll:['cards','UserPlus'],settings:['settings','SlidersHorizontal'],logout:['cards','LogOut'],scan:['history','ScanLine'],check:['history','CircleCheck'],denied:['history','ShieldX'],door:['settings','DoorClosed'],lock:['settings','LockKeyhole'],wifi:['settings','Wifi'],edit:['cards','Pencil'],ban:['cards','Ban'],restore:['cards','RotateCcw'],search:['cards','Search'],eye:['login','Eye'],nfc:['user','Nfc'],save:['settings','Save']};
+const icons={dashboard:['cards','LayoutDashboard'],cards:['cards','ContactRound'],history:['cards','History'],enroll:['cards','UserPlus'],settings:['settings','SlidersHorizontal'],maintenance:['history','ScanLine'],logout:['cards','LogOut'],scan:['history','ScanLine'],check:['history','CircleCheck'],denied:['history','ShieldX'],door:['settings','DoorClosed'],lock:['settings','LockKeyhole'],wifi:['settings','Wifi'],edit:['cards','Pencil'],ban:['cards','Ban'],restore:['cards','RotateCcw'],search:['cards','Search'],eye:['login','Eye'],nfc:['user','Nfc'],save:['settings','Save']};
 function icon(name,size=18){const [screen,key]=icons[name] || icons.scan;return `<img class="icon" src="${asset(screen,key)}" width="${size}" height="${size}" alt="">`;}
 function brand(){return `<div class="brand"><img src="${asset('login','SmartDoorPintuSinyal')}" alt=""><div class="wordmark"><strong>SmartDoor</strong><small>AKSES CERDAS, RASA AMAN.</small></div></div>`;}
 const badge=(text,type='')=>`<span class="badge ${type}">${e(text)}</span>`;
@@ -22,7 +22,7 @@ function login(){
   app.innerHTML=`<main class="login-page"><section class="login-story">${brand()}${badge('SMART DOOR SYSTEM','blue')}<h1>Satu kartu.<br>Akses yang lebih aman.</h1><p>Autentikasi dengan RFID, pantau status pintu, dan tinjau riwayat akses dalam satu ruang.</p><div class="login-illustration"><img class="ambient" src="${asset('login','AmbientCircle')}" alt=""><img class="lock-photo" src="/assets/login-imgSmartdoor4.png" alt="Kunci pintu dengan akses RFID"><span class="shield"><img src="${asset('login','ShieldCheck')}" width="22" height="22" alt=""></span></div><div class="feature-tags">${badge('RFID','blue')}${badge('Limit switch','blue')}${badge('WiFi + MQTT','blue')}</div></section><section class="login-box"><form id="login-form"><h2>Selamat datang</h2><p>Masuk untuk mengakses ruang SmartDoor Anda.</p><label>Username<input name="username" autocomplete="username" required maxlength="40" value="${e(localStorage.getItem('smartdoor_username')||'')}"></label><label>Kata sandi<div class="password"><input name="password" type="password" autocomplete="current-password" required maxlength="128"><button type="button" data-action="password" aria-label="Tampilkan kata sandi">${icon('eye',16)}</button></div></label><small>Gunakan ikon mata untuk menampilkan kata sandi.</small><label class="remember"><input name="remember" type="checkbox" ${localStorage.getItem('smartdoor_username')?'checked':''}>Ingat akun saya di perangkat ini</label><p class="error-text" role="alert" id="login-error"></p><button class="btn primary full" type="submit">MASUK →</button></form></section></main>`;
 }
 function navigation(mobile=false){
-  const links=admin()?[['dashboard','Dashboard'],['cards',mobile?'RFID':'Manajemen RFID'],['history',mobile?'Riwayat':'Riwayat Akses'],['settings',mobile?'Perangkat':'Pengaturan Perangkat'],['enroll',mobile?'Pengguna':'Tambah Pengguna']]:[['dashboard','Dashboard'],['history','Riwayat Akses Saya']];
+  const links=admin()?[['dashboard','Dashboard'],['cards',mobile?'RFID':'Manajemen RFID'],['history',mobile?'Riwayat':'Riwayat Akses'],['maintenance',mobile?'Monitor':'Maintenance'],['settings',mobile?'Perangkat':'Pengaturan Perangkat'],['enroll',mobile?'Pengguna':'Tambah Pengguna']]:[['dashboard','Dashboard'],['history','Riwayat Akses Saya']];
   return links.map(([key,label])=>`<a href="#${key}" class="${route===key?'active':''}" ${route===key?'aria-current="page"':''}>${icon(key)}<span>${label}</span></a>`).join('')+(mobile?`<button data-action="logout" aria-label="Keluar akun">${icon('logout')}<span>Keluar</span></button>`:'');
 }
 function shell(content){
@@ -75,7 +75,27 @@ function settingsPage(){
   const s=settings,hw=state.hardware;
   return heading('Pengaturan Perangkat','Konfigurasi komunikasi dan tinjau komponen prototipe SmartDoor.',`<button class="btn primary" type="submit" form="settings-form">${icon('save',16)}Simpan konfigurasi</button>`)+`<div class="settings-grid"><div class="stack"><section class="panel"><div class="row panel-head"><div><h2>Koneksi WiFi</h2><small>Jaringan perangkat ESP32</small></div>${badge(hw.online?'Online':'Offline',hw.online?'':'amber')}</div><div class="form-grid"><label>SSID<input value="Diatur pada firmware/config.h" readonly></label><label>Kata sandi WiFi<input value="Dikelola pada ESP32" readonly></label></div><p class="help">Firmware saat ini mengatur Wi-Fi melalui config.h. Perubahan Wi-Fi memerlukan upload firmware; web tidak mengirim perubahan Wi-Fi.</p></section><section class="panel"><div class="row panel-head"><div><h2>Komunikasi MQTT</h2><small>Pengiriman peristiwa akses ke website</small></div>${badge(hw.broker_connected?'Terhubung':'Terputus',hw.broker_connected?'':'amber')}</div><form id="settings-form" class="inline-form"><div class="field-row"><label>Alamat broker<input name="host" required value="${e(s.host)}"></label><label class="narrow">Port<input name="port" type="number" min="1" max="65535" required value="${s.port}"></label></div><div class="form-grid"><label>Username<input name="username" value="${e(s.username)}" maxlength="100" autocomplete="off"></label><label>Kata sandi MQTT<input name="password" type="password" placeholder="${s.password_set?'Tersimpan · kosongkan untuk mempertahankan':'Belum diatur'}" maxlength="256" autocomplete="new-password"></label></div><label>Prefix topik<input name="prefix" required value="${e(s.prefix)}"></label><label>Nama perangkat<input name="device_name" required value="${e(s.device_name)}" maxlength="80"></label><label class="remember"><input name="tls" type="checkbox" ${s.tls?'checked':''}>Gunakan TLS (mqtts)</label><p class="help">Topik akses: ${e(s.prefix)}/access/event. Konfigurasi broker harus cocok dengan firmware. Simpan untuk menghubungkan ulang server.</p></form><div class="row field-note"><small>${e(hw.error || 'Koneksi broker aktif.')}</small><button class="btn" data-action="reconnect">Hubungkan ulang</button></div></section></div><div class="stack"><section class="panel"><h2>Identitas perangkat</h2><dl class="settings-meta"><div><dt>Nama perangkat</dt><dd>${e(s.device_name)}</dd></div><div><dt>Prefix</dt><dd>${e(s.prefix)}</dd></div><div><dt>Heartbeat terakhir</dt><dd>${hw.last_seen?new Date(hw.last_seen).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta'}):'Belum diterima'}</dd></div><div><dt>Backend</dt><dd>Node.js + SQLite</dd></div></dl></section>${statusPanel()}</div></div>`;
 }
-function render(){if(!state)return;const views={dashboard,cards:cardsPage,history:historyPage,enroll:enrollPage,settings:settingsPage};shell((views[route] || dashboard)());}
+function uptime(seconds){
+  if(typeof seconds!=='number' || seconds<0)return '—';
+  const h=Math.floor(seconds/3600),m=Math.floor((seconds%3600)/60),s=seconds%60;
+  return h?`${h}j ${m}m ${s}d`:m?`${m}m ${s}d`:`${s} dtk`;
+}
+function hexVersion(v){return typeof v==='number' && v>0?'0x'+v.toString(16).toUpperCase().padStart(2,'0'):'—';}
+function maintenanceBody(){
+  const m=maintenance || {...state.hardware,last_rfid:null,events:[]};
+  const d=m.device || {},online=m.online;
+  const switchPressed=typeof d.switch_pressed==='boolean'?d.switch_pressed:d.door_closed;
+  const servoUs=typeof d.servo_us==='number'?d.servo_us:(d.locked?2300:1000);
+  const rfid=m.last_rfid;
+  const rfidCardBadge=rfid?(rfid.card_status==='active'?badge(`Terdaftar · ${rfid.card_name}`):rfid.card_status==='blocked'?badge(`Diblokir · ${rfid.card_name}`,'red'):badge('Belum terdaftar','amber')):badge('Menunggu scan','blue');
+  const events=m.events || [];
+  const rfidFallback=online && d.last_uid?`<small>UID TERAKHIR DI ESP32</small><strong class="uid">${formatUid(d.last_uid)}</strong><span class="sub">Hex: ${e(d.last_uid)}</span>`:`<small>PEMBACA RFID RC522</small><strong>BELUM ADA KARTU</strong><span class="sub">Tempelkan kartu/tag ke RC522 untuk melihat UID di sini</span>`;
+  return `<div class="metrics">${metric('Status ESP32',online?'Online':'Offline',m.broker_connected?(online?`${d.ip || 'Terhubung'}${d.rssi!=null?' · '+d.rssi+' dBm':''}`:'Broker aktif · menunggu ESP32'):(m.error || 'Broker terputus'),'wifi')}${metric('Limit Switch (GPIO 32)',online?(switchPressed?'TERTEKAN':'TIDAK TEKAN'):'Offline',online?(switchPressed?'GPIO 32 = LOW · Pintu tertutup':'GPIO 32 = HIGH · Pintu terbuka'):'Menunggu heartbeat ESP32','door')}${metric('RFID RC522 (SPI)',online?(d.reader_ready?'SIAP':'ERROR'):'Offline',rfid?`Terakhir: ${formatUid(rfid.uid)}`:online?`Versi chip: ${hexVersion(d.rfid_version)}`:'Menunggu heartbeat ESP32','scan')}${metric('Servo SG90 (GPIO 25)',online?(d.locked?'KUNCI':'BUKA'):'Offline',online?`PWM aktif: ${servoUs} us`:'Menunggu heartbeat ESP32','lock')}</div><div class="maint-grid"><section class="panel"><div class="row panel-head"><div><h2>Limit Switch &amp; Komponen</h2><small>Pembacaan langsung pin ESP32 (refresh 1 detik)</small></div>${online?badge(switchPressed?'TERTEKAN (LOW)':'TIDAK TERTEKAN (HIGH)',switchPressed?'':'amber'):badge('Offline','amber')}</div><dl class="settings-meta"><div><dt>Limit Switch (Raw GPIO 32)</dt><dd><strong>${online?(switchPressed?'TERTEKAN · LOW':'TIDAK TERTEKAN · HIGH'):'Belum diketahui'}</strong></dd></div><div><dt>Posisi Pintu (Debounced 50 ms)</dt><dd>${online?(d.door_closed?'Tertutup':'Terbuka'):'Belum diketahui'}</dd></div><div><dt>Servo SG90 (GPIO 25)</dt><dd>${online?`${d.locked?'Terkunci':'Terbuka'} (${servoUs} us)`:'Belum diketahui'}</dd></div><div><dt>Buzzer PWM (GPIO 26)</dt><dd>${online?(d.buzzer_on?'Berbunyi (2500 Hz)':d.alarm?'Alarm aktif':'Diam / Siaga'):'Belum diketahui'}</dd></div><div><dt>Alarm Pintu (&gt;5 menit)</dt><dd>${online?(d.alarm?'AKTIF':'Normal'):'Belum diketahui'}</dd></div><div><dt>OLED I2C (0x3C)</dt><dd>${online?(d.oled_ready?'OK (Terdeteksi)':'ERROR'):'Belum diketahui'}</dd></div><div><dt>IP &amp; Sinyal Wi-Fi</dt><dd>${online?`${e(d.ip || '—')}${d.rssi!=null?' · '+d.rssi+' dBm':''}`:'—'}</dd></div><div><dt>Uptime · Heartbeat</dt><dd>${online?`${uptime(d.uptime_s)} · ${m.last_seen?new Date(m.last_seen).toLocaleTimeString('id-ID',{hour12:false,timeZone:'Asia/Jakarta'}):'—'}`:'Belum diterima'}</dd></div></dl></section><section class="panel"><div class="row panel-head"><div><h2>Pembacaan RFID Langsung</h2><small>Menampilkan setiap kartu yang ditempel ke RC522</small></div>${online?badge(d.reader_ready?`RC522 OK · ${hexVersion(d.rfid_version)}`:'RC522 ERROR',d.reader_ready?'':'red'):badge('Offline','amber')}</div><div class="oled">${rfid?`<small>UID TERAKHIR · ${e(rfid.at)}</small><strong class="uid">${formatUid(rfid.uid)}</strong><span class="sub">Hex: ${e(rfid.uid)}${rfid.type?' · '+e(rfid.type):''}${rfid.mode?' · mode: '+e(rfid.mode):''}</span>`:rfidFallback}</div><div class="row field-note"><small><strong>Status di database</strong></small>${rfidCardBadge}</div>${rfid?`<div class="maint-actions"><button class="btn" data-action="copy-uid" data-uid="${e(rfid.uid)}">Salin UID</button>${rfid.card_status==='unknown'?'<a class="btn primary" href="#enroll">Daftarkan di Tambah Pengguna →</a>':''}</div>`:''}<p class="help">Pembacaan RFID di halaman ini tetap muncul walau pintu sedang terbuka atau kartu belum terdaftar di database.</p></section></div><section class="panel maint-log"><div class="row panel-head"><div><h2>Log Live Sensor</h2><small>25 perubahan terakhir limit switch &amp; pembacaan RFID (in-memory, tidak mengubah riwayat akses)</small></div>${badge(`${events.length} peristiwa`,'blue')}</div>${events.length?`<div class="table-wrap"><table><thead><tr><th>Waktu</th><th>Sensor</th><th>Pembacaan</th><th>Keterangan</th></tr></thead><tbody>${events.map(ev=>`<tr><td><strong>${e(ev.at)}</strong></td><td>${badge(ev.type==='rfid'?'RFID RC522':'Limit Switch',ev.type==='rfid'?'blue':'amber')}</td><td class="${ev.type==='rfid'?'uid':''}"><strong>${e(ev.type==='rfid'?formatUid(ev.summary):ev.summary)}</strong></td><td class="muted">${e(ev.detail)}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">Belum ada data sensor masuk. Tekan/lepas limit switch atau tempelkan kartu RFID ke ESP32.</div>'}</section>`;
+}
+function maintenancePage(){
+  return heading('Maintenance & Diagnostik','Pantau kondisi limit switch (tertekan/lepas), pembacaan UID RFID, dan status komponen ESP32 secara langsung.',`<div class="actions"><button class="btn" data-action="clear-maintenance">Bersihkan log</button><button class="btn primary" data-action="reconnect">Hubungkan ulang MQTT</button></div>`)+`<div id="maintenance-live">${maintenanceBody()}</div>`;
+}
+function render(){if(!state)return;const views={dashboard,cards:cardsPage,history:historyPage,enroll:enrollPage,settings:settingsPage,maintenance:maintenancePage};shell((views[route] || dashboard)());}
 async function refresh(repaint=true){
   state=await api('/api/data');
   if(repaint)render();
@@ -83,10 +103,11 @@ async function refresh(repaint=true){
 async function navigate(){
   const current=++requestNumber;
   route=location.hash.slice(1) || 'dashboard';
-  if(!['dashboard','cards','history','enroll','settings'].includes(route) || (!admin() && !['dashboard','history'].includes(route)))route='dashboard';
+  if(!['dashboard','cards','history','enroll','settings','maintenance'].includes(route) || (!admin() && !['dashboard','history'].includes(route)))route='dashboard';
   if(route==='history'){const data=await api('/api/history?'+new URLSearchParams(historyFilter));if(current!==requestNumber)return;history=data;}
   if(route==='enroll' || route==='cards')users=await api('/api/users');
   if(route==='settings')settings=await api('/api/settings');
+  if(route==='maintenance'){const data=await api('/api/maintenance');if(current!==requestNumber)return;maintenance=data;}
   if(current===requestNumber)render();
 }
 function showDialog(html){dialog.innerHTML=html;dialog.showModal();}
@@ -148,6 +169,8 @@ document.addEventListener('click',async event=>{
     if(action==='cancel-enroll'){await api('/api/enroll/cancel',{});dialog.close();}
     if(action==='save-enroll'){await api('/api/enroll/save',{id:button.dataset.id});dialog.close();toast('Kartu berhasil didaftarkan.');await refresh(false);location.hash='cards';}
     if(action==='reconnect'){await api('/api/mqtt/reconnect',{});toast('Menghubungkan ulang broker MQTT.');}
+    if(action==='clear-maintenance'){await api('/api/maintenance/clear',{});maintenance=await api('/api/maintenance');const box=document.querySelector('#maintenance-live');if(box)box.innerHTML=maintenanceBody();toast('Log live sensor dibersihkan.');}
+    if(action==='copy-uid'){await navigator.clipboard.writeText(button.dataset.uid);toast('UID disalin: '+formatUid(button.dataset.uid));}
   }catch(error){toast(error.message);}
 });
 dialog.addEventListener('cancel',event=>{if(dialog.querySelector('[data-enrollment]')){event.preventDefault();api('/api/enroll/cancel',{}).then(()=>dialog.close()).catch(error=>toast(error.message));}});
@@ -165,3 +188,13 @@ setInterval(async()=>{
     enrollmentDialog();
   }catch(error){if(state)toast('Pembaruan data gagal. Periksa koneksi ke server.');}
 },2000);
+setInterval(async()=>{
+  if(!state || document.hidden || route!=='maintenance' || dialog.open || maintenanceBusy)return;
+  maintenanceBusy=true;
+  try{
+    maintenance=await api('/api/maintenance');
+    const box=document.querySelector('#maintenance-live');
+    if(box)box.innerHTML=maintenanceBody();
+  }catch{}
+  finally{maintenanceBusy=false;}
+},1000);
